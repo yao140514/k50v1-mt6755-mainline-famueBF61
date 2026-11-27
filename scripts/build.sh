@@ -37,6 +37,7 @@ MKFB=drivers/video/fbdev/Makefile
 grep -q "lkfb.o" "$MKFB" || echo 'obj-$(CONFIG_FB_LKFB) += lkfb.o' >> "$MKFB"
 printf '#define BUILD_EPOCH %sULL
 ' "$(date +%s)" > drivers/mt6755_buildstamp.h
+cp "$PROJ/drivers/mt6755_tux_logo.h" drivers/mt6755_tux_logo.h
 cp "$PROJ/drivers/mt6755_disp_dbg.c" drivers/mt6755_disp_dbg.c
 cp "$PROJ/drivers/mt6755_i2c_scan.c" drivers/mt6755_i2c_scan.c
 cp "$PROJ/drivers/mt6755_charger_probe.c" drivers/mt6755_charger_probe.c

@@ -37,6 +37,7 @@
 #include <linux/workqueue.h>
 
 #include "mt6755_buildstamp.h"
+#include "mt6755_tux_logo.h"
 
 #define DISP_OVL0_BASE	0x14008000
 
@@ -96,44 +97,23 @@ static void bar_text(int x, int y, const char *s, u32 fg)
 }
 
 /*
- * Pixel-art tux, 44x48, anchored at the bottom of the 80-row bar.
- * Drawn from primitives -- no font/palette dependencies, colors guaranteed.
+ * Blit the original 80x80 kernel boot logo (logo_linux_clut224.ppm, baked
+ * as raw RGB in mt6755_tux_logo.h).  Its background is pure black, which
+ * matches the bar, so the tuxes sit on the bar seamlessly -- and unlike
+ * the CLUT224 palette path, the colors cannot come out wrong.
  */
-static void bar_ellipse(int cx, int cy, int rx, int ry, u32 c)
-{
-	int x, y;
-
-	for (y = -ry; y <= ry; y++)
-		for (x = -rx; x <= rx; x++)
-			if ((long)x * x * ry * ry + (long)y * y * rx * rx <=
-			    (long)rx * rx * ry * ry)
-				bar_pixel(cx + x, cy + y, c);
-}
-
 static void bar_tux(int x0)
 {
-	int y0 = BAR_ROWS - 48;		/* 32 */
-	u32 black = 0xff101010u, white = 0xfff8f8f8u;
-	u32 yellow = 0xffffd000u, gray = 0xff404040u;
+	int px, py;
 
-	/* body */
-	bar_ellipse(x0 + 22, y0 + 26, 20, 22, black);
-	/* belly */
-	bar_ellipse(x0 + 22, y0 + 30, 12, 15, white);
-	/* eyes */
-	bar_ellipse(x0 + 16, y0 + 10, 3, 4, white);
-	bar_ellipse(x0 + 28, y0 + 10, 3, 4, white);
-	bar_pixel(x0 + 16, y0 + 10, gray);
-	bar_pixel(x0 + 28, y0 + 10, gray);
-	/* beak */
-	bar_fill(x0 + 19, y0 + 14, 8, 4, yellow);
-	bar_fill(x0 + 20, y0 + 18, 6, 2, yellow);
-	/* wings */
-	bar_ellipse(x0 + 2, y0 + 30, 4, 12, black);
-	bar_ellipse(x0 + 42, y0 + 30, 4, 12, black);
-	/* feet */
-	bar_fill(x0 + 10, y0 + 46, 10, 2, yellow);
-	bar_fill(x0 + 24, y0 + 46, 10, 2, yellow);
+	for (py = 0; py < 80; py++)
+		for (px = 0; px < 80; px++) {
+			const unsigned char *rgb = &tux_rgb[(py * 80 + px) * 3];
+
+			bar_pixel(x0 + px, py,
+				  0xff000000u | (rgb[0] << 16) |
+				  (rgb[1] << 8) | rgb[2]);
+		}
 }
 
 /* battery line + clock line: everything that changes over time */
