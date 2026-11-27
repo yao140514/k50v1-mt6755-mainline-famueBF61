@@ -1,15 +1,21 @@
 /*
- * mainline boot menu (r105) -- standalone, does not touch boot_mode_menu.c.
+ * mainline boot menu (r107) -- standalone, does not touch boot_mode_menu.c.
  *
- * Eight entries, VOL_UP = next, power key = confirm.  The selection is
- * persisted into misc (magic MTK2BOOT + u32 slot) so it survives the
- * reboot into the chosen system:
+ * Eight entries.  KEY SITUATION ON THIS BOARD:
+ *   - mtk_detect_key(17) / PMIC HOME line floats, always reports pressed;
+ *   - the keypad matrix volume positions (row 7, bits 2/3) read 0 forever,
+ *     i.e. the volume keys also look permanently pressed in LK.
+ * So the menu is designed as a single-key (power) menu:
+ *   - the selection auto-advances every 2 s,
+ *   - a fresh power-key press confirms,
+ *   - Reboot / Power Off need a double press within 2 s,
+ *   - 20 s without input -> misc default (no action).
  *
- *   slot 0 = boot      (Android)        slot 1 = boot_linux (mainline)
- *   slot 2 = open this menu again on the next boot
+ * Opened from boot_mode.c when the power key is held at boot, or when
+ * misc slot == 2 ("dualboot menu" from Linux/Android).
  *
- * Opened from boot_mode.c when volume-up is held ~200 ms, or when misc
- * slot == 2 ("dualboot menu" from Linux/Android).
+ * The selection is persisted into misc (magic MTK2BOOT + u32 slot):
+ *   slot 0 = boot (Android)   slot 1 = boot_linux (mainline)   slot 2 = menu
  */
 
 #include <sys/types.h>
@@ -45,17 +51,10 @@ static int menu_misc_write(unsigned int slot)
 	return (partition_write("misc", 0, buf, sizeof(buf)) > 0) ? 0 : -1;
 }
 
-/*
- * MT6353 TOPSTATUS bit1 = debounced power key.  Polarity-agnostic use:
- * the menu captures the idle level at entry and treats a stable flip as
- * a press, so it works whichever way the line idles.
- */
-static int menu_pwrkey_level(void)
+static int menu_pwr_pressed(void)
 {
-	unsigned int v = 0;
-
-	pmic_read_interface(MT6353_TOPSTATUS, &v, 0x1, 1);
-	return (int)(v & 0x1);
+	/* PMIC PWRKEY, debounced in hardware (TOPSTATUS bit1) */
+	return mtk_detect_key(MTK_PMIC_PWR_KEY) ? 1 : 0;
 }
 
 /* PSCI SYSTEM_OFF (ATF is resident while LK runs) */
@@ -66,77 +65,65 @@ static void menu_psci_power_off(void)
 	__asm__ __volatile__("smc #0" : : "r"(r0) : "memory");
 }
 
-static void menu_draw(int select)
+static void menu_draw(int select, const char *note)
 {
 	int i;
 
 	video_clean_screen();
 	video_set_cursor(video_get_rows() / 2, 0);
 	video_printf("=== k50v1 boot menu ===\n");
-	video_printf("[VOL_UP next / PWR select]\n\n");
+	video_printf("[PWR = OK, auto-advance 2s]\n\n");
 	for (i = 0; i < MAINLINE_MENU_ITEMS; i++)
 		video_printf("%s %s\n", (i == select) ? ">>" : "  ", menu_items[i]);
+	if (note)
+		video_printf("\n%s\n", note);
 }
 
-/*
- * Volume keys are NOT usable through mtk_detect_key() on this board: key 17
- * maps to the PMIC HOME line, which floats and always reads "pressed" (that
- * is why the stock menu was disabled for bring-up).  The real volume keys
- * sit in the keypad matrix, so we watch KP_MEM registers for any change
- * from the idle state instead.  Power = confirm (PMIC PWRKEY, hardware
- * debounced).  The selection auto-advances every 3 s through the boot
- * entries only, and the menu times out to the misc default after 25 s, so
- * it can never hang and can never land on Reboot/Power Off by itself.
- */
 void boot_menu_mainline_select(void)
 {
-	unsigned short kpd_idle[8];
-	unsigned long long t_last, t_start;
-	int select = 0;
-	int k;
+	unsigned long long t_last, t_start, t_arm = 0;
+	int select = 0, prev = 1, armed = 0;
+	int i;
 
 	mt65xx_backlight_on();
-	menu_draw(select);
+	menu_draw(select, NULL);
 
-	for (k = 0; k < 8; k++)
-		kpd_idle[k] = DRV_Reg16(KP_MEM1 + (k << 2));
+	/* the power key may still be held from the power-on press */
+	for (i = 0; i < 60 && menu_pwr_pressed(); i++)
+		mdelay(50);
 
 	t_last = get_timer(0);
 	t_start = t_last;
+	prev = menu_pwr_pressed();
 
 	while (1) {
-		int changed = 0;
+		int pk = menu_pwr_pressed();
 
-		/* any matrix key (volume up/down) advances the selection */
-		for (k = 0; k < 8; k++) {
-			if (DRV_Reg16(KP_MEM1 + (k << 2)) != kpd_idle[k]) {
-				changed = 1;
-				break;
+		if (pk && !prev) {		/* fresh press */
+			mdelay(60);
+			if (!menu_pwr_pressed()) {
+				prev = 0;
+				continue;
 			}
-		}
-		if (changed) {
-			select = (select + 1) % MAINLINE_MENU_ITEMS;
-			menu_draw(select);
-			t_last = get_timer(0);
-			mdelay(300);	/* key repeat guard */
-			continue;
-		}
-
-		/* power key confirms (PMIC PWRKEY, hardware debounced) */
-		if (mtk_detect_key(MTK_PMIC_PWR_KEY)) {
-			mdelay(30);
-			if (mtk_detect_key(MTK_PMIC_PWR_KEY))
+			if (select < 6)
+				break;		/* boot entries: single press */
+			/* destructive entries: double press within 2 s */
+			if (armed && get_timer(t_arm) < 2000)
 				break;
+			armed = 1;
+			t_arm = get_timer(0);
+			menu_draw(select, "press PWR again to confirm");
 		}
+		prev = pk;
 
-		if (get_timer(t_last) > 3000) {
-			/* auto-advance only through the boot entries */
-			select = (select < 6) ? (select + 1) % 6 : 0;
-			menu_draw(select);
+		if (get_timer(t_last) > 2000) {
+			select = (select + 1) % MAINLINE_MENU_ITEMS;
+			armed = 0;
+			menu_draw(select, NULL);
 			t_last = get_timer(0);
 		}
-		if (get_timer(t_start) > 25000) {
-			select = -1;	/* keep the misc default */
+		if (get_timer(t_start) > 20000) {
+			select = -1;	/* timeout: misc default applies */
 			break;
 		}
 
@@ -145,7 +132,7 @@ void boot_menu_mainline_select(void)
 
 	video_clean_screen();
 	if (select < 0)
-		return;		/* timed out -- misc default applies */
+		return;
 	switch (select) {
 	case 0:	/* Android Boot */
 		menu_misc_write(0);
