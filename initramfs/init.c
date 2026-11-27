@@ -173,6 +173,23 @@ static int make_node_from_sysfs(int part, const char *node, char *name, size_t n
 	return ret;
 }
 
+/* cmdline_has(): look for a token in /proc/cmdline */
+static int cmdline_has(const char *want)
+{
+	int fd = open("/proc/cmdline", O_RDONLY);
+	char buf[1024];
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	buf[n] = 0;
+	return strstr(buf, want) != NULL;
+}
+
 static int try_mount(const char *dev, const char *mnt)
 {
 	int r;
