@@ -56,7 +56,9 @@
 #define L_CON_APHA	0xffu		/* constant alpha */
 
 static void __iomem *fb;
-extern int mt6353_tz_offset_min;  /* /sys/kernel/mt6353/tz_offset_min */
+extern int mt6353_tz_offset_min;
+extern void mt6353_bat_get(int *mv, int *ma, int *cap, int *chg);
+extern bool mt6353_chgmode_active(void);  /* /sys/kernel/mt6353/tz_offset_min */
 #define tz_offset_min mt6353_tz_offset_min
 
 static void bar_refresh(struct work_struct *w);
@@ -114,6 +116,103 @@ static void bar_tux(int x0)
 				  0xff000000u | (rgb[0] << 16) |
 				  (rgb[1] << 8) | rgb[2]);
 		}
+}
+
+static void bar_text_scale(int x, int y, const char *s, int scale, u32 fg)
+{
+	const unsigned char *glyphs = font_vga_8x16.data;
+	int row, col, dx, dy;
+
+	for (; *s; s++, x += 8 * scale) {
+		const unsigned char *g = glyphs + (unsigned char)(*s) * 16;
+
+		for (row = 0; row < 16; row++) {
+			unsigned char bits = g[row];
+
+			for (col = 0; col < 8; col++) {
+				if (!(bits & (0x80 >> col)))
+					continue;
+				for (dy = 0; dy < scale; dy++)
+					for (dx = 0; dx < scale; dx++)
+						bar_pixel(x + col * scale + dx,
+							  y + row * scale + dy, fg);
+			}
+		}
+	}
+}
+
+/*
+ * Charging-mode panel: full-screen battery page (voltage, percentage,
+ * charge current) or a blank screen.  Called from the PMIC driver on
+ * power-key presses; the backlight is handled there.
+ */
+void mt6755_disp_chgmode_screen(int on)
+{
+	int mv, ma, cap, chg;
+	char buf[64];
+	time64_t now;
+	struct tm tm;
+	int bx = 120, by = 230, bw = 240, bh = 110;
+	int fill;
+
+	if (!fb)
+		return;
+
+	bar_fill(0, 0, LKFB_WIDTH, LKFB_HEIGHT, 0xff000000);
+	if (!on)
+		return;
+
+	mt6353_bat_get(&mv, &ma, &cap, &chg);
+
+	bar_text_scale(40, 50, "k50v1", 2, 0xffffd000u);
+	bar_text_scale(40, 90, "charging mode", 2, 0xffffffffu);
+
+	/* battery outline + terminal */
+	bar_fill(bx, by, bw, bh, 0xffffffffu);
+	bar_fill(bx + 3, by + 3, bw - 6, bh - 6, 0xff000000u);
+	bar_fill(bx + bw, by + bh / 3, 8, bh / 3, 0xffffffffu);
+
+	/* fill proportional to capacity */
+	if (cap >= 0) {
+		fill = (bw - 10) * cap / 100;
+		bar_fill(bx + 5, by + 5, fill, bh - 10,
+			 chg ? 0xff00e000u : 0xffffffffu);
+	}
+
+	/* percentage */
+	if (cap >= 0)
+		snprintf(buf, sizeof(buf), "%d%%", cap);
+	else
+		snprintf(buf, sizeof(buf), "--");
+	bar_text_scale(bx + 60, by + bh + 30, buf, 3,
+		       chg ? 0xff00ff00u : 0xffffffffu);
+
+	/* voltage / current / state */
+	if (mv > 0)
+		snprintf(buf, sizeof(buf), "%d.%02d V", mv / 1000,
+			 (mv % 1000) / 10);
+	else
+		snprintf(buf, sizeof(buf), "no battery data");
+	bar_text_scale(bx + 20, by + bh + 100, buf, 2, 0xffffffffu);
+
+	if (ma != 0) {
+		snprintf(buf, sizeof(buf), "%d mA %s", ma > 0 ? ma : -ma,
+			 ma > 0 ? "charging" : "discharging");
+	} else {
+		snprintf(buf, sizeof(buf), "current n/a");
+	}
+	bar_text_scale(bx + 20, by + bh + 145, buf, 2,
+		       (ma > 0) ? 0xff00ff00u : 0xffc0c0c0u);
+
+	/* clock */
+	now = ktime_get_real_seconds() + (time64_t)mt6353_tz_offset_min * 60;
+	time64_to_tm(now, 0, &tm);
+	snprintf(buf, sizeof(buf), "%02d:%02d", tm.tm_hour, tm.tm_min);
+	bar_text_scale(170, 640, buf, 3, 0xffffff00u);
+
+	/* hint */
+	bar_text(60, 760, "PWR: screen on/off    hold PWR 4s: reboot",
+		 0xff808080u);
 }
 
 /* battery line + clock line: everything that changes over time */
@@ -191,7 +290,9 @@ static void bar_dynamic(bool battery_ok)
 
 static void bar_refresh(struct work_struct *w)
 {
-	bar_dynamic(true);
+	/* the charging-mode panel owns the whole screen */
+	if (!mt6353_chgmode_active())
+		bar_dynamic(true);
 	schedule_delayed_work(&bar_work, msecs_to_jiffies(1000));
 }
 

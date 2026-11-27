@@ -1964,6 +1964,24 @@ int main(void)
 	setenv("HOME", "/", 1);
 	setenv("TERM", "vt100", 1);
 	setenv("ENV", "/etc/profile", 1);
+	/*
+	 * LK boot menu entry "Linux Charging" appends mtk_chgmode=1:
+	 * no shell, no console hub, no telnet -- CPU7 only, and the kernel
+	 * owns the screen (PWR = battery page, hold 4 s = reboot).
+	 */
+	if (cmdline_has("mtk_chgmode=1")) {
+		int fd;
+
+		mark("charging mode (bootloader requested): shell disabled");
+		fd = open("/sys/kernel/mt6353/chgmode", O_WRONLY);
+		if (fd >= 0) {
+			write(fd, "1", 1);
+			close(fd);
+		}
+		for (;;)
+			pause();
+	}
+
 	mark("starting console hub (shell shared by ttyS0/tty0/telnet)");
 	execl("/bin/consolehub", "consolehub", NULL);
 	printf("exec /bin/busybox failed: errno %d (%s)\n", errno, strerror(errno));

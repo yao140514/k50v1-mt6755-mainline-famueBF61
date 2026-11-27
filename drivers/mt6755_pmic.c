@@ -33,6 +33,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/reboot.h>
 #include <linux/workqueue.h>
 
 #define PWRAP_BASE		0x1000D000
@@ -93,14 +94,25 @@
 
 #define KICK_INTERVAL		msecs_to_jiffies(10000)
 
+extern void mt6755_disp_chgmode_screen(int on);
+
 int mt6353_tz_offset_min = 480;	/* CST; /sys/kernel/mt6353/tz_offset_min */
 EXPORT_SYMBOL_GPL(mt6353_tz_offset_min);
 
 static void __iomem *pwrap_base;
 static void __iomem *pwm_base;
 static bool chgmode;
+static bool chg_screen_on;	/* battery info page visible */
 static int pwrkey_baseline = -1;
 static int pwrkey_hold_polls;
+static int pwrkey_press_ticks;
+static bool pwrkey_down;
+
+bool mt6353_chgmode_active(void)
+{
+	return chgmode;
+}
+EXPORT_SYMBOL_GPL(mt6353_chgmode_active);
 static struct power_supply *bat_psy;
 
 static int pwrap_wait_state(u32 want, int tries)
@@ -347,7 +359,20 @@ static const struct power_supply_desc bat_desc = {
 	.get_property = bat_get_prop,
 };
 
-/* ---- charging mode: cpu0 only, backlight off, power-key exit ---- */
+/* one-shot battery snapshot for the charging-mode panel */
+void mt6353_bat_get(int *mv, int *ma, int *cap, int *chg)
+{
+	int mv_bat = auxadc_read_checked(0, MT6353_AUXADC_ADC23);
+	int mv_i = auxadc_read_checked(1, MT6353_AUXADC_ADC25);
+
+	*mv = mv_bat;
+	*ma = (mv_bat > 0 && mv_i > 0) ? (mv_i - mv_bat) * 1000 / 68 : 0;
+	*cap = (mv_bat > 0) ? clamp((mv_bat - 3400) * 100 / 800, 0, 100) : -1;
+	*chg = charger_active() ? 1 : 0;
+}
+EXPORT_SYMBOL_GPL(mt6353_bat_get);
+
+/* ---- charging mode: cpu7 only, screen off, PWR = info / hold = reboot ---- */
 
 static void bar_backlight_set(int level_1024)
 {
@@ -365,7 +390,8 @@ static void chgmode_exit_locked(void)
 	int i;
 
 	chgmode = false;
-	for (i = 1; i < 8; i++) {
+	chg_screen_on = false;
+	for (i = 0; i < 8; i++) {
 		if (!cpu_online(i) && cpu_possible(i))
 			add_cpu(i);
 	}
@@ -377,6 +403,12 @@ static void pwrkey_poll(struct work_struct *w);
 
 static DECLARE_DELAYED_WORK(pwrkey_work, pwrkey_poll);
 
+static void chg_screen_refresh(void)
+{
+	mt6755_disp_chgmode_screen(chg_screen_on ? 1 : 0);
+	bar_backlight_set(chg_screen_on ? PWM_LEVEL_DEFAULT : 0);
+}
+
 static void pwrkey_poll(struct work_struct *w)
 {
 	u32 v = 0;
@@ -387,25 +419,50 @@ static void pwrkey_poll(struct work_struct *w)
 	else
 		bit = 0;
 
-	if (chgmode) {
-		if (pwrkey_baseline < 0)
-			pwrkey_baseline = bit;
-		if (bit != pwrkey_baseline)
-			pwrkey_hold_polls++;
-		else
-			pwrkey_hold_polls = 0;
-
-		/* held for ~1.8 s at 300 ms polling -> leave charging mode */
-		if (pwrkey_hold_polls >= 6) {
-			pr_info("mt6353: power key held, leaving charging mode\n");
-			chgmode_exit_locked();
-			pwrkey_hold_polls = 0;
-			pwrkey_baseline = -1;
-		}
-	} else {
+	if (!chgmode) {
 		pwrkey_baseline = -1;
-		pwrkey_hold_polls = 0;
+		pwrkey_press_ticks = 0;
+		pwrkey_down = false;
+		schedule_delayed_work(&pwrkey_work, msecs_to_jiffies(300));
+		return;
 	}
+
+	if (pwrkey_baseline < 0)
+		pwrkey_baseline = bit;
+
+	if (bit != pwrkey_baseline) {
+		/* pressed (debounced: 2 ticks) */
+		if (!pwrkey_down && ++pwrkey_press_ticks < 2) {
+			schedule_delayed_work(&pwrkey_work,
+					      msecs_to_jiffies(300));
+			return;
+		}
+		pwrkey_down = true;
+		pwrkey_press_ticks++;
+
+		/* held ~4 s (13 ticks): reboot to leave charging mode */
+		if (pwrkey_press_ticks >= 15) {
+			pr_info("mt6353: power key held, rebooting\n");
+			kernel_restart("charging-mode-exit");
+		}
+	} else if (pwrkey_down) {
+		/* released: short press toggles the battery info page */
+		if (pwrkey_press_ticks < 9) {
+			chg_screen_on = !chg_screen_on;
+			pr_info("mt6353: battery page %s\n",
+				chg_screen_on ? "on" : "off");
+			chg_screen_refresh();
+		}
+		pwrkey_down = false;
+		pwrkey_press_ticks = 0;
+	} else {
+		pwrkey_press_ticks = 0;
+	}
+
+	/* keep the info page live while visible */
+	if (chg_screen_on)
+		chg_screen_refresh();
+
 	schedule_delayed_work(&pwrkey_work, msecs_to_jiffies(300));
 }
 
@@ -416,14 +473,21 @@ static void chgmode_enter(void)
 	if (chgmode)
 		return;
 	chgmode = true;
+	chg_screen_on = false;
 	pwrkey_baseline = -1;
 	pwrkey_hold_polls = 0;
-	for (i = 1; i < 8; i++) {
+	pwrkey_press_ticks = 0;
+	pwrkey_down = false;
+	/* keep only CPU7 */
+	for (i = 0; i < 8; i++) {
+		if (i == 7)
+			continue;
 		if (cpu_online(i))
 			remove_cpu(i);
 	}
+	mt6755_disp_chgmode_screen(0);
 	bar_backlight_set(0);
-	pr_info("mt6353: charging mode ON (cpu0 only, backlight off)\n");
+	pr_info("mt6353: charging mode ON (cpu7 only, screen off, PWR=info, hold 4s=reboot)\n");
 }
 
 /* ---- sysfs: /sys/kernel/mt6353/{chgmode,pwrkey,tz_offset_min} ---- */
