@@ -11,28 +11,28 @@
  *   WACS2_RDATA  base+0xA4   FSM state in bits [18:16], data in [15:0]
  *   WACS2_VLDCLR base+0xA8   write 1 to clear the read-valid flag
  *
- * The driver dumps the charger block and switches the MT6353 integrated
- * linear charger on following LK's pchr_turn_on_charging() sequence:
- * leave USBDL mode (we are always plugged into USB and USBDL locks the
- * charger), arm the 32 s charger watchdog (which then needs regular
- * kicking -- a delayed work does that), set the 450 mA input limit and
- * finally assert CSDAC_EN + CHR_EN + auto mode.  The vendor-shipped
- * register defaults define the charge profile; the PMIC provides the
- * over-voltage / over-temperature hardware protection.
- *
- * Temporary: replace by a proper power_supply driver once the register
- * map is fully understood.
+ * Features:
+ *   - charger bring-up: LK's pchr_turn_on_charging() sequence (leave USBDL,
+ *     arm the 32 s charger watchdog, 450 mA input limit, CSDAC + CHR_EN +
+ *     auto mode), re-applied automatically when VBUS comes back after an
+ *     unplug (the hardware turns the charger off on VBUS removal);
+ *   - watchdog kick every 10 s so the charger stays enabled;
+ *   - AUXADC battery voltage / current (channels 0/1), with a
+ *     clear-request-then-set read so every read starts a fresh conversion;
+ *   - standard power_supply device /sys/class/power_supply/battery;
+ *   - charging mode (cpu0 only + backlight off) with power-key exit;
+ *   - /sys/kernel/mt6353/{chgmode,pwrkey,tz_offset_min}.
  */
 
+#include <linux/cpu.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/kobject.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
-#include <linux/cpu.h>
-#include <linux/kobject.h>
 #include <linux/workqueue.h>
 
 #define PWRAP_BASE		0x1000D000
@@ -60,14 +60,8 @@
 #define MT6353_EN_STATUS2	0x0210
 #define MT6353_TOP_RST_STATUS	0x02AE
 #define MT6353_TOPSTATUS	0x021C	/* bit1 = debounced power key */
-#define PWRKEY_DEB		BIT(1)
-#define DISPSYS_PWM0_BASE	0x1100E000
-#define PWM_SIZE		0x100
-#define PWM_EN_OFF		0x00
-#define PWM_COMMIT_OFF		0x08
-#define PWM_CON1_OFF		0x14
-#define PWM_LEVEL_DEFAULT	762	/* LK backlight 190 -> 1024 scale */
 #define MT6353_AUXADC_RQST0_SET	0x0E9A
+#define MT6353_AUXADC_RQST0_CLR	0x0E9C
 #define MT6353_AUXADC_ADC23	0x0E2E	/* CH0 BATSNS out + RDY bit15 */
 #define MT6353_AUXADC_ADC25	0x0E32	/* CH1 ISENSE out + RDY bit15 */
 
@@ -86,100 +80,28 @@
 #define CHRWDT_WR		BIT(8)
 #define CHRWDT_EN		BIT(4)
 
-#define KICK_INTERVAL		msecs_to_jiffies(20000)
+/* power key (TOPSTATUS) */
+#define PWRKEY_DEB		BIT(1)
+
+/* backlight (DISP_PWM0) */
+#define DISPSYS_PWM0_BASE	0x1100E000
+#define PWM_SIZE		0x100
+#define PWM_EN_OFF		0x00
+#define PWM_COMMIT_OFF		0x08
+#define PWM_CON1_OFF		0x14
+#define PWM_LEVEL_DEFAULT	762	/* LK backlight 190 -> 1024 scale */
+
+#define KICK_INTERVAL		msecs_to_jiffies(10000)
+
+int mt6353_tz_offset_min = 480;	/* CST; /sys/kernel/mt6353/tz_offset_min */
+EXPORT_SYMBOL_GPL(mt6353_tz_offset_min);
 
 static void __iomem *pwrap_base;
-
-static int pwrap_update(u32 adr, u16 mask, u16 set);
-
-static void charger_wdt_kick(struct work_struct *w);
-
-static int pwrap_read(u32 adr, u32 *val);
-static int pwrap_write(u32 adr, u16 val);
-static void pwrkey_poll(struct work_struct *w);
-
-static DECLARE_DELAYED_WORK(wdt_kick, charger_wdt_kick);
-
-/* ---- charging mode: cpu0 only, backlight off, exit on power-key hold ---- */
 static void __iomem *pwm_base;
 static bool chgmode;
 static int pwrkey_baseline = -1;
 static int pwrkey_hold_polls;
-
-static DECLARE_DELAYED_WORK(pwrkey_work, pwrkey_poll);
-
-static void backlight_set(int level_1024)
-{
-	if (!pwm_base)
-		return;
-	writel(0, pwm_base + PWM_COMMIT_OFF);
-	writel((level_1024 << 16) | 0x3FF, pwm_base + PWM_CON1_OFF);
-	writel(level_1024 > 0 ? 1 : 0, pwm_base + PWM_EN_OFF);
-	writel(1, pwm_base + PWM_COMMIT_OFF);
-	writel(0, pwm_base + PWM_COMMIT_OFF);
-}
-
-static void chgmode_exit_locked(void)
-{
-	int i;
-
-	chgmode = false;
-	for (i = 1; i < 8; i++) {
-		if (!cpu_online(i) && cpu_possible(i))
-			add_cpu(i);
-	}
-	backlight_set(PWM_LEVEL_DEFAULT);
-	pr_info("mt6353: charging mode OFF (all cpus online, backlight on)\n");
-}
-
-static void pwrkey_poll(struct work_struct *w)
-{
-	u32 v = 0;
-	int bit;
-
-	if (pwrap_base && pwrap_read(MT6353_TOPSTATUS, &v) == 0)
-		bit = (v & PWRKEY_DEB) ? 1 : 0;
-	else
-		bit = 0;
-
-	if (chgmode) {
-		if (pwrkey_baseline < 0)
-			pwrkey_baseline = bit;
-		if (bit != pwrkey_baseline)
-			pwrkey_hold_polls++;
-		else
-			pwrkey_hold_polls = 0;
-
-		/* held for ~1.8 s at 300 ms polling -> leave charging mode */
-		if (pwrkey_hold_polls >= 6) {
-			pr_info("mt6353: power key held, leaving charging mode\n");
-			chgmode_exit_locked();
-			pwrkey_hold_polls = 0;
-			pwrkey_baseline = -1;
-		}
-	} else {
-		pwrkey_baseline = -1;
-		pwrkey_hold_polls = 0;
-	}
-	schedule_delayed_work(&pwrkey_work, msecs_to_jiffies(300));
-}
-
-static void chgmode_enter(void)
-{
-	int i;
-
-	if (chgmode)
-		return;
-	chgmode = true;
-	pwrkey_baseline = -1;
-	pwrkey_hold_polls = 0;
-	for (i = 1; i < 8; i++) {
-		if (cpu_online(i))
-			remove_cpu(i);
-	}
-	backlight_set(0);
-	pr_info("mt6353: charging mode ON (cpu0 only, backlight off)\n");
-}
+static struct power_supply *bat_psy;
 
 static int pwrap_wait_state(u32 want, int tries)
 {
@@ -247,25 +169,85 @@ static void dump_reg(const char *name, u32 adr)
 		pr_info("mt6353: %-24s [0x%04x] read failed\n", name, adr);
 }
 
+/* LK pchr_turn_on_charging() sequence -- also used on VBUS replug */
+static void charger_reenable(void)
+{
+	/* leave USBDL (usb download lock) mode */
+	pwrap_update(MT6353_CHR_CON16, BIT(2), BIT(2));
+	/* BC1.2 detection reset */
+	pwrap_update(MT6353_CHR_CON20, BIT(1), BIT(1));
+
+	/* watchdog: 32 s timeout, arm it and enable */
+	pwrap_update(MT6353_CHR_CON13, 0xF, 0x3);
+	pwrap_update(MT6353_CHR_CON13, CHRWDT_WR | CHRWDT_EN, CHRWDT_WR | CHRWDT_EN);
+	pwrap_update(MT6353_CHR_CON15, BIT(0), BIT(0));
+
+	/* input current limit: CS_VTH 0xC = 450 mA */
+	pwrap_update(MT6353_CHR_CON4, 0xF, 0xC);
+
+	/* the actual switch */
+	pwrap_update(MT6353_CHR_CON0, RG_CSDAC_EN | RG_CHR_EN,
+		     RG_CSDAC_EN | RG_CHR_EN);
+	pwrap_update(MT6353_CHR_CON25, BIT(2), BIT(2));
+
+	/* battery CV + current sense on */
+	pwrap_update(MT6353_CHR_CON2, RG_VBAT_CV_EN | RG_CS_EN,
+		     RG_VBAT_CV_EN | RG_CS_EN);
+	pwrap_update(MT6353_CHR_CON0,
+		     RG_VCDT_HV_EN | RG_PCHR_AUTOMODE | RG_CHR_EN,
+		     RG_VCDT_HV_EN | RG_PCHR_AUTOMODE | RG_CHR_EN);
+}
+
+static void charger_wdt_kick(struct work_struct *w);
+
+static DECLARE_DELAYED_WORK(wdt_kick, charger_wdt_kick);
+
 static void charger_wdt_kick(struct work_struct *w)
 {
-	/* the charger watchdog re-arms the timeout and clears on expiry */
-	if (pwrap_base)
+	u32 v = 0;
+
+	if (pwrap_base) {
 		pwrap_update(MT6353_CHR_CON13, CHRWDT_WR, CHRWDT_WR);
+
+		/*
+		 * VBUS removal turns the charger hardware off; on replug
+		 * nothing re-enables it.  Detect and run the bring-up
+		 * sequence again so charging survives unplug/replug.
+		 */
+		if (pwrap_read(MT6353_CHR_CON0, &v) == 0 &&
+		    (v & RGS_CHRDET) && !(v & RG_CHR_EN)) {
+			pr_info("mt6353: vbus back, charger off -- re-enabling\n");
+			charger_reenable();
+		}
+	}
 	schedule_delayed_work(&wdt_kick, KICK_INTERVAL);
 }
 
-
 /*
- * AUXADC: request a conversion, wait for RDY, convert.  Channels 0/1 use
+ * AUXADC: clear the request bit first, then set it.  The _SET register is
+ * write-1-to-set: re-writing an already-set bit does not start a new
+ * conversion, the RDY flag stays up and we keep reading the very first
+ * sample (the "frozen battery voltage" bug).  Channels 0/1 convert with
  * raw * 3 * 1800 / 32768 (matches the preloader: raw 20432 -> 3367 mV).
  */
 static int auxadc_read_mv(int ch, u32 out_reg)
 {
 	u32 v;
-	int tries = 20;
+	int tries = 30;
 
+	pwrap_write(MT6353_AUXADC_RQST0_CLR, 1u << ch);
 	pwrap_write(MT6353_AUXADC_RQST0_SET, 1u << ch);
+
+	/* wait for the new conversion to start (RDY drops) ... */
+	while (tries-- > 0) {
+		if (pwrap_read(out_reg, &v) != 0)
+			return -EIO;
+		if (!(v & BIT(15)))
+			break;
+		udelay(50);
+	}
+	/* ... and to finish (RDY rises again) */
+	tries = 50;
 	while (tries-- > 0) {
 		if (pwrap_read(out_reg, &v) != 0)
 			return -EIO;
@@ -365,7 +347,86 @@ static const struct power_supply_desc bat_desc = {
 	.get_property = bat_get_prop,
 };
 
-static struct power_supply *bat_psy;
+/* ---- charging mode: cpu0 only, backlight off, power-key exit ---- */
+
+static void bar_backlight_set(int level_1024)
+{
+	if (!pwm_base)
+		return;
+	writel(0, pwm_base + PWM_COMMIT_OFF);
+	writel((level_1024 << 16) | 0x3FF, pwm_base + PWM_CON1_OFF);
+	writel(level_1024 > 0 ? 1 : 0, pwm_base + PWM_EN_OFF);
+	writel(1, pwm_base + PWM_COMMIT_OFF);
+	writel(0, pwm_base + PWM_COMMIT_OFF);
+}
+
+static void chgmode_exit_locked(void)
+{
+	int i;
+
+	chgmode = false;
+	for (i = 1; i < 8; i++) {
+		if (!cpu_online(i) && cpu_possible(i))
+			add_cpu(i);
+	}
+	bar_backlight_set(PWM_LEVEL_DEFAULT);
+	pr_info("mt6353: charging mode OFF (all cpus online, backlight on)\n");
+}
+
+static void pwrkey_poll(struct work_struct *w);
+
+static DECLARE_DELAYED_WORK(pwrkey_work, pwrkey_poll);
+
+static void pwrkey_poll(struct work_struct *w)
+{
+	u32 v = 0;
+	int bit;
+
+	if (pwrap_base && pwrap_read(MT6353_TOPSTATUS, &v) == 0)
+		bit = (v & PWRKEY_DEB) ? 1 : 0;
+	else
+		bit = 0;
+
+	if (chgmode) {
+		if (pwrkey_baseline < 0)
+			pwrkey_baseline = bit;
+		if (bit != pwrkey_baseline)
+			pwrkey_hold_polls++;
+		else
+			pwrkey_hold_polls = 0;
+
+		/* held for ~1.8 s at 300 ms polling -> leave charging mode */
+		if (pwrkey_hold_polls >= 6) {
+			pr_info("mt6353: power key held, leaving charging mode\n");
+			chgmode_exit_locked();
+			pwrkey_hold_polls = 0;
+			pwrkey_baseline = -1;
+		}
+	} else {
+		pwrkey_baseline = -1;
+		pwrkey_hold_polls = 0;
+	}
+	schedule_delayed_work(&pwrkey_work, msecs_to_jiffies(300));
+}
+
+static void chgmode_enter(void)
+{
+	int i;
+
+	if (chgmode)
+		return;
+	chgmode = true;
+	pwrkey_baseline = -1;
+	pwrkey_hold_polls = 0;
+	for (i = 1; i < 8; i++) {
+		if (cpu_online(i))
+			remove_cpu(i);
+	}
+	bar_backlight_set(0);
+	pr_info("mt6353: charging mode ON (cpu0 only, backlight off)\n");
+}
+
+/* ---- sysfs: /sys/kernel/mt6353/{chgmode,pwrkey,tz_offset_min} ---- */
 
 static ssize_t chgmode_show(struct kobject *kobj, struct kobj_attribute *a,
 			    char *buf)
@@ -397,14 +458,33 @@ static ssize_t pwrkey_show(struct kobject *kobj, struct kobj_attribute *a,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", (v & PWRKEY_DEB) ? 1 : 0);
 }
 
+static ssize_t tz_show(struct kobject *kobj, struct kobj_attribute *a,
+		       char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mt6353_tz_offset_min);
+}
+
+static ssize_t tz_store(struct kobject *kobj, struct kobj_attribute *a,
+			const char *buf, size_t count)
+{
+	int v;
+
+	if (kstrtoint(buf, 10, &v) == 0 && v > -1440 && v < 1440)
+		mt6353_tz_offset_min = v;
+	return count;
+}
+
 static struct kobj_attribute chgmode_attr = __ATTR(chgmode, 0644,
 						   chgmode_show, chgmode_store);
 static struct kobj_attribute pwrkey_attr = __ATTR(pwrkey, 0444,
 						  pwrkey_show, NULL);
+static struct kobj_attribute tz_attr = __ATTR(tz_offset_min, 0644,
+					      tz_show, tz_store);
 
 static struct attribute *mt6353_attrs[] = {
 	&chgmode_attr.attr,
 	&pwrkey_attr.attr,
+	&tz_attr.attr,
 	NULL
 };
 
@@ -443,59 +523,14 @@ static int __init mt6353_pmic_init(void)
 			(v & RG_PCHR_AUTOMODE) ? "on" : "off");
 
 		if (!(v & RG_CHR_EN)) {
-			/* leave USBDL (usb download lock) mode */
-			pwrap_update(MT6353_CHR_CON16, BIT(2), BIT(2));
-			/* BC1.2 detection reset */
-			pwrap_update(MT6353_CHR_CON20, BIT(1), BIT(1));
-
-			/* watchdog: 32 s timeout, arm it and enable */
-			pwrap_update(MT6353_CHR_CON13, 0xF, 0x3);
-			pwrap_update(MT6353_CHR_CON13,
-				     CHRWDT_WR | CHRWDT_EN, CHRWDT_WR | CHRWDT_EN);
-			pwrap_update(MT6353_CHR_CON15, BIT(0), BIT(0));
-
-			/* input current limit: CS_VTH 0xC = 450 mA */
-			pwrap_update(MT6353_CHR_CON4, 0xF, 0xC);
-
-			/* the actual switch */
-			pwrap_update(MT6353_CHR_CON0,
-				     RG_CSDAC_EN | RG_CHR_EN,
-				     RG_CSDAC_EN | RG_CHR_EN);
-			pwrap_update(MT6353_CHR_CON25, BIT(2), BIT(2));
-
-			/* battery CV + current sense on */
-			pwrap_update(MT6353_CHR_CON2,
-				     RG_VBAT_CV_EN | RG_CS_EN,
-				     RG_VBAT_CV_EN | RG_CS_EN);
-			pwrap_update(MT6353_CHR_CON0,
-				     RG_VCDT_HV_EN | RG_PCHR_AUTOMODE | RG_CHR_EN,
-				     RG_VCDT_HV_EN | RG_PCHR_AUTOMODE | RG_CHR_EN);
-
+			charger_reenable();
 			pwrap_read(MT6353_CHR_CON0, &v);
 			pr_info("mt6353: charging requested, CHR_CON0 now %#05x\n", v);
 		}
 	}
 
-	/*
-	 * Diagnostics: did any of the writes stick at all?  TD is a benign
-	 * field -- write 0x3 and read it back to separate "WACS2 write is
-	 * broken" from "the charger hardware clears the enable bits".
-	 */
-	{
-		u32 td = 0;
-
-		pwrap_update(MT6353_CHR_CON13, 0xF, 0x3);
-		pwrap_read(MT6353_CHR_CON13, &td);
-		pr_info("mt6353: write test: TD bits = %#04x (%s)\n",
-			td & 0xF, ((td & 0xF) == 0x3) ? "writes stick" : "writes lost");
-
-		dump_reg("CHR_CON13 (wdt)", MT6353_CHR_CON13);
-		dump_reg("CHR_CON15 (wdt int)", MT6353_CHR_CON15);
-		dump_reg("CHR_CON16 (usbdl)", MT6353_CHR_CON16);
-		dump_reg("CHR_CON20 (bc11)", MT6353_CHR_CON20);
-		dump_reg("CHR_CON25 (csdac mode)", MT6353_CHR_CON25);
-		dump_reg("TOP_RST_STATUS", MT6353_TOP_RST_STATUS);
-	}
+	dump_reg("EN_STATUS1", MT6353_EN_STATUS1);
+	dump_reg("EN_STATUS2", MT6353_EN_STATUS2);
 
 	/* backlight control + power-key polling + charging-mode sysfs */
 	pwm_base = ioremap(DISPSYS_PWM0_BASE, PWM_SIZE);
@@ -505,12 +540,8 @@ static int __init mt6353_pmic_init(void)
 	if (sysfs_create_group(kernel_kobj, &mt6353_attr_group) != 0)
 		pr_info("mt6353: sysfs group creation failed\n");
 
-	/* keep kicking the watchdog regardless of the state */
 	schedule_delayed_work(&wdt_kick, KICK_INTERVAL);
 	schedule_delayed_work(&pwrkey_work, msecs_to_jiffies(300));
-
-	dump_reg("EN_STATUS1", MT6353_EN_STATUS1);
-	dump_reg("EN_STATUS2", MT6353_EN_STATUS2);
 
 	/* /sys/class/power_supply/battery -- standard battery query point */
 	{
@@ -533,5 +564,5 @@ static int __init mt6353_pmic_init(void)
 }
 late_initcall(mt6353_pmic_init);
 
-MODULE_DESCRIPTION("MT6353 PMIC/PWRAP bring-up driver (charger + diagnostics)");
+MODULE_DESCRIPTION("MT6353 PMIC/PWRAP bring-up driver (charger + battery + chgmode)");
 MODULE_LICENSE("GPL");

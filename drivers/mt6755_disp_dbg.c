@@ -32,7 +32,6 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
-#include <linux/linux_logo.h>
 #include <linux/power_supply.h>
 #include <linux/time64.h>
 #include <linux/workqueue.h>
@@ -56,6 +55,9 @@
 #define L_CON_APHA	0xffu		/* constant alpha */
 
 static void __iomem *fb;
+extern int mt6353_tz_offset_min;  /* /sys/kernel/mt6353/tz_offset_min */
+#define tz_offset_min mt6353_tz_offset_min
+
 static void bar_refresh(struct work_struct *w);
 static DECLARE_DELAYED_WORK(bar_work, bar_refresh);
 
@@ -93,22 +95,45 @@ static void bar_text(int x, int y, const char *s, u32 fg)
 	}
 }
 
-/* blit one 80x80 CLUT224 logo into the bar (init time only) */
-static void bar_penguin(int x)
+/*
+ * Pixel-art tux, 44x48, anchored at the bottom of the 80-row bar.
+ * Drawn from primitives -- no font/palette dependencies, colors guaranteed.
+ */
+static void bar_ellipse(int cx, int cy, int rx, int ry, u32 c)
 {
-	const struct linux_logo *logo = &logo_linux_clut224;
-	int px, py;
+	int x, y;
 
-	for (py = 0; py < logo->height; py++) {
-		for (px = 0; px < logo->width; px++) {
-			u8 idx = logo->data[py * logo->width + px];
-			const u8 *rgb = logo->clut + idx * 3;
+	for (y = -ry; y <= ry; y++)
+		for (x = -rx; x <= rx; x++)
+			if ((long)x * x * ry * ry + (long)y * y * rx * rx <=
+			    (long)rx * rx * ry * ry)
+				bar_pixel(cx + x, cy + y, c);
+}
 
-			bar_pixel(x + px, py,
-				  0xff000000u | (rgb[0] << 16) |
-				  (rgb[1] << 8) | rgb[2]);
-		}
-	}
+static void bar_tux(int x0)
+{
+	int y0 = BAR_ROWS - 48;		/* 32 */
+	u32 black = 0xff101010u, white = 0xfff8f8f8u;
+	u32 yellow = 0xffffd000u, gray = 0xff404040u;
+
+	/* body */
+	bar_ellipse(x0 + 22, y0 + 26, 20, 22, black);
+	/* belly */
+	bar_ellipse(x0 + 22, y0 + 30, 12, 15, white);
+	/* eyes */
+	bar_ellipse(x0 + 16, y0 + 10, 3, 4, white);
+	bar_ellipse(x0 + 28, y0 + 10, 3, 4, white);
+	bar_pixel(x0 + 16, y0 + 10, gray);
+	bar_pixel(x0 + 28, y0 + 10, gray);
+	/* beak */
+	bar_fill(x0 + 19, y0 + 14, 8, 4, yellow);
+	bar_fill(x0 + 20, y0 + 18, 6, 2, yellow);
+	/* wings */
+	bar_ellipse(x0 + 2, y0 + 30, 4, 12, black);
+	bar_ellipse(x0 + 42, y0 + 30, 4, 12, black);
+	/* feet */
+	bar_fill(x0 + 10, y0 + 46, 10, 2, yellow);
+	bar_fill(x0 + 24, y0 + 46, 10, 2, yellow);
 }
 
 /* battery line + clock line: everything that changes over time */
@@ -163,7 +188,7 @@ static void bar_dynamic(bool battery_ok)
 	/* live clock (system time, CST) + build stamp */
 	bar_fill(BAR_TXT_X, 62, LKFB_WIDTH - BAR_TXT_X, 18, 0xff000000u);
 	{
-		time64_t now = ktime_get_real_seconds() + 8 * 3600;
+		time64_t now = ktime_get_real_seconds() + tz_offset_min * 60;
 		struct tm tm;
 
 		time64_to_tm(now, 0, &tm);
@@ -172,7 +197,7 @@ static void bar_dynamic(bool battery_ok)
 		bar_text(BAR_TXT_X, 62, buf, 0xffffff00u);
 	}
 	{
-		time64_t bld = BUILD_EPOCH + 8 * 3600;
+		time64_t bld = BUILD_EPOCH + tz_offset_min * 60;
 		struct tm bt;
 
 		time64_to_tm(bld, 0, &bt);
@@ -241,14 +266,10 @@ static int __init mt6755_disp_fixup(void)
 		for (i = 0; i < LKFB_WIDTH * LKFB_HEIGHT; i++)
 			p[i] = 0xff000000;
 
-		/* static content: penguins + version lines (init data only) */
-#ifndef CONFIG_LOGO_LINUX_CLUT224
-		pr_info("mt6755-disp: no CLUT224 logo in kernel\n");
-#else
-		bar_penguin(0);
-		bar_penguin(80);
-		bar_penguin(160);
-#endif
+		/* static content: penguins + version lines */
+		bar_tux(6);
+		bar_tux(94);
+		bar_tux(182);
 		bar_text(BAR_TXT_X, 6, "mtk6755 mainline Linux", 0xffffffffu);
 		bar_text(BAR_TXT_X, 26, "6.12.115 by yao140514", 0xffffffffu);
 		bar_dynamic(false);
