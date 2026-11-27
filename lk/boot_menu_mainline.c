@@ -78,37 +78,74 @@ static void menu_draw(int select)
 		video_printf("%s %s\n", (i == select) ? ">>" : "  ", menu_items[i]);
 }
 
+/*
+ * Volume keys are NOT usable through mtk_detect_key() on this board: key 17
+ * maps to the PMIC HOME line, which floats and always reads "pressed" (that
+ * is why the stock menu was disabled for bring-up).  The real volume keys
+ * sit in the keypad matrix, so we watch KP_MEM registers for any change
+ * from the idle state instead.  Power = confirm (PMIC PWRKEY, hardware
+ * debounced).  The selection auto-advances every 3 s through the boot
+ * entries only, and the menu times out to the misc default after 25 s, so
+ * it can never hang and can never land on Reboot/Power Off by itself.
+ */
 void boot_menu_mainline_select(void)
 {
+	unsigned short kpd_idle[8];
+	unsigned long long t_last, t_start;
 	int select = 0;
-	int base, press = 0;
-	unsigned int v = 0;
-	int i;
+	int k;
 
 	mt65xx_backlight_on();
 	menu_draw(select);
-	base = menu_pwrkey_level();
+
+	for (k = 0; k < 8; k++)
+		kpd_idle[k] = DRV_Reg16(KP_MEM1 + (k << 2));
+
+	t_last = get_timer(0);
+	t_start = t_last;
 
 	while (1) {
-		if (mtk_detect_key(MT65XX_BOOT_MENU_KEY)) {
+		int changed = 0;
+
+		/* any matrix key (volume up/down) advances the selection */
+		for (k = 0; k < 8; k++) {
+			if (DRV_Reg16(KP_MEM1 + (k << 2)) != kpd_idle[k]) {
+				changed = 1;
+				break;
+			}
+		}
+		if (changed) {
 			select = (select + 1) % MAINLINE_MENU_ITEMS;
 			menu_draw(select);
-			mdelay(350);	/* key repeat guard */
+			t_last = get_timer(0);
+			mdelay(300);	/* key repeat guard */
 			continue;
 		}
 
-		v = (unsigned int)menu_pwrkey_level();
-		if ((int)v == base) {
-			press = 0;
-		} else {
-			press++;
-			if (press == 3)		/* stable ~150 ms: confirmed */
+		/* power key confirms (PMIC PWRKEY, hardware debounced) */
+		if (mtk_detect_key(MTK_PMIC_PWR_KEY)) {
+			mdelay(30);
+			if (mtk_detect_key(MTK_PMIC_PWR_KEY))
 				break;
 		}
+
+		if (get_timer(t_last) > 3000) {
+			/* auto-advance only through the boot entries */
+			select = (select < 6) ? (select + 1) % 6 : 0;
+			menu_draw(select);
+			t_last = get_timer(0);
+		}
+		if (get_timer(t_start) > 25000) {
+			select = -1;	/* keep the misc default */
+			break;
+		}
+
 		mdelay(50);
 	}
 
 	video_clean_screen();
+	if (select < 0)
+		return;		/* timed out -- misc default applies */
 	switch (select) {
 	case 0:	/* Android Boot */
 		menu_misc_write(0);
