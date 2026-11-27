@@ -135,22 +135,18 @@ void boot_menu_mainline_select(void)
 		return;
 	switch (select) {
 	case 0:	/* Android Boot */
-		menu_misc_write(0);
 		g_bootimg_part_override[0] = 0;
 		g_boot_mode = NORMAL_BOOT;
 		break;
 	case 1:	/* Linux Boot */
-		menu_misc_write(1);
 		strcpy(g_bootimg_part_override, "boot_linux");
 		g_boot_mode = NORMAL_BOOT;
 		break;
 	case 2:	/* Android Charging (MTK power-off charging) */
-		menu_misc_write(0);
 		g_bootimg_part_override[0] = 0;
 		g_boot_mode = KERNEL_POWER_OFF_CHARGING_BOOT;
 		break;
 	case 3:	/* Linux Charging */
-		menu_misc_write(1);
 		strcpy(g_bootimg_part_override, "boot_linux");
 		g_boot_mode = NORMAL_BOOT;
 		cmdline_append("mtk_chgmode=1");
