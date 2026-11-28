@@ -32,10 +32,10 @@
 #include <platform/mt_pmic.h>
 #include <part_interface.h>
 
-#define MAINLINE_MENU_ITEMS 8
+#define MAINLINE_MENU_ITEMS 9
 static const char *menu_items[MAINLINE_MENU_ITEMS] = {
 	"Android Boot", "Linux Boot", "Android Charging", "Linux Charging",
-	"Bootloader", "Recovery", "Reboot", "Power Off",
+	"Bootloader", "Recovery", "Erase misc", "Reboot", "Power Off",
 };
 
 extern char g_bootimg_part_override[24];
@@ -53,8 +53,24 @@ static int menu_misc_write(unsigned int slot)
 
 static int menu_pwr_pressed(void)
 {
-	/* PMIC PWRKEY, debounced in hardware (TOPSTATUS bit1) */
-	return mtk_detect_key(MTK_PMIC_PWR_KEY) ? 1 : 0;
+	unsigned int v = 0;
+
+	/*
+	 * Read the debounced power key straight from the PMIC.  Do NOT use
+	 * mtk_detect_key(): it dprintf()s on every call, and at a 50 ms poll
+	 * rate that floods the 921600 baud console until the UART blocks and
+	 * the watchdog reboots the board.
+	 */
+	pmic_read_interface(MT6353_TOPSTATUS, &v, 0x1, 1);
+	return (int)(v & 0x1);
+}
+
+/* PSCI SYSTEM_OFF via HVC conduit (used when the DT says method = hvc) */
+static void menu_hvc_power_off(void)
+{
+	register unsigned long r0 __asm__("r0") = 0x84000008u;
+
+	__asm__ __volatile__("hvc #0" : : "r"(r0) : "memory");
 }
 
 /* PSCI SYSTEM_OFF (ATF is resident while LK runs) */
@@ -88,9 +104,8 @@ void boot_menu_mainline_select(void)
 	mt65xx_backlight_on();
 	menu_draw(select, NULL);
 
-	/* the power key may still be held from the power-on press */
-	for (i = 0; i < 60 && menu_pwr_pressed(); i++)
-		mdelay(50);
+	/* let the user release the power key from the power-on press */
+	mdelay(300);
 
 	t_last = get_timer(0);
 	t_start = t_last;
@@ -157,12 +172,27 @@ void boot_menu_mainline_select(void)
 	case 5:	/* Recovery */
 		g_boot_mode = RECOVERY_BOOT;
 		break;
-	case 6:	/* Reboot */
+	case 6:	/* Erase misc */
+		video_printf("Erasing misc...\n");
+		if (partition_exists("misc")) {
+			unsigned char zbuf[512];
+
+			memset(zbuf, 0, sizeof(zbuf));
+			partition_write("misc", 0, zbuf, sizeof(zbuf));
+			video_printf("misc erased - next boot shows this menu\n");
+		} else {
+			video_printf("no misc partition (old GPT?)\n");
+		}
+		mdelay(800);
+		select = -1;	/* keep the misc default (now empty) */
+		break;
+	case 7:	/* Reboot */
 		video_printf("Rebooting...\n");
+		mtk_wdt_init();		/* SW reset needs the WDT clocked */
 		mtk_wdt_sw_reset();
 		while (1)
 			;	/* not reached */
-	case 7:	/* Power Off */
+	case 8:	/* Power Off */
 		video_printf("Powering off...\n");
 		menu_psci_power_off();
 		while (1)

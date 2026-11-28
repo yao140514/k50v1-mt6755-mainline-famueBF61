@@ -49,7 +49,7 @@
 #include <platform/mt_logo.h>
 #include <target/board.h>
 #include <platform/mt_disp_drv.h>
-#include <partition.h>
+#include <part_interface.h>
 #include <platform/mt_leds.h>
 
 // global variable for specifying boot mode (default = NORMAL)
@@ -193,7 +193,8 @@ void boot_mode_select(void)
 			int have = 0;
 
 			memset(mbuf, 0, sizeof(mbuf));
-			if (partition_read("misc", 0, mbuf, sizeof(mbuf)) > 0 &&
+			if (partition_exists("misc") &&
+			    partition_read("misc", 0, mbuf, sizeof(mbuf)) > 0 &&
 			    memcmp(mbuf, "MTK2BOOT", 8) == 0) {
 				slot = (u32)mbuf[8] | ((u32)mbuf[9] << 8) |
 				       ((u32)mbuf[10] << 16) |
@@ -229,8 +230,9 @@ void boot_mode_select(void)
 					g_boot_mode = NORMAL_BOOT;
 				}
 				memset(mbuf, 0, sizeof(mbuf));
-				partition_write("misc", 0, mbuf,
-						sizeof(mbuf));
+				if (partition_exists("misc"))
+					partition_write("misc", 0, mbuf,
+							sizeof(mbuf));
 			} else {
 				dprintf(CRITICAL,
 					"[LK] no misc request -> boot menu\n");
@@ -240,14 +242,32 @@ void boot_mode_select(void)
 				mtk_wdt_init();
 			}
 
-			/* boot logo while the kernel image loads */
+			/*
+			 * Boot logo while the kernel image loads.  Only paint
+			 * the framebuffer: the overlay scans it continuously
+			 * in video mode, so no explicit mt_disp_update() is
+			 * needed -- and that extra commit is what hung on the
+			 * DSI trigger (busy forever -> watchdog reset -> boot
+			 * loop) on this board.
+			 */
+			/*
+			 * Splash while the image loads.  NOT
+			 * mt_disp_show_boot_logo(): the logo animation DB on
+			 * this device is invalid ("fb: no logo" at init) and
+			 * the animation path dereferences garbage ->
+			 * "data abort, halting" -> watchdog boot loop.
+			 * Paint a text splash with the same path the menu
+			 * already uses, which is known good.
+			 */
 #ifndef MACH_FPGA_NO_DISPLAY
-			mt_disp_show_boot_logo();
+			video_clean_screen();
+			video_set_cursor(video_get_rows() / 3, 0);
+			video_printf("\n     Booting %s ...\n",
+				     g_bootimg_part_override[0] ?
+				     g_bootimg_part_override : "Android");
 #endif
 #ifndef MACH_FPGA
 			mt65xx_backlight_on();
-			mt_disp_update(0, 0, CFG_DISPLAY_WIDTH,
-				       CFG_DISPLAY_HEIGHT);
 #endif
 			return;
 		}
