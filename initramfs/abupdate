@@ -1,0 +1,40 @@
+#!/bin/sh
+# abupdate - A/B style update helper for this device
+#
+#   A slot = "boot"        (/dev/mmcblk0p20)  <- flash the new image here
+#   B slot = "boot_linux"  (/dev/mmcblk0p21)  <- dd copy, used for testing
+#
+# usage: abupdate [-n]
+#   (no args)  copy A -> B, verify, then reboot into B (one-shot via misc)
+#   -n         copy A -> B, verify, do NOT reboot
+set -e
+
+A=/dev/mmcblk0p20
+B=/dev/mmcblk0p21
+
+echo "== A(boot) -> B(boot_linux) =="
+dd if=$A of=$B bs=1M 2>&1 | tail -1
+sync
+
+echo "== verify =="
+md5a=$(dd if=$A bs=1M count=32 2>/dev/null | md5sum | cut -d' ' -f1)
+md5b=$(dd if=$B bs=1M count=32 2>/dev/null | md5sum | cut -d' ' -f1)
+echo "A: $md5a"
+echo "B: $md5b"
+if [ "$md5a" != "$md5b" ]; then
+	echo "MISMATCH - aborting"
+	exit 1
+fi
+echo "OK (identical)"
+
+if [ "$1" = "-n" ]; then
+	echo "copied only (-n), no reboot"
+	exit 0
+fi
+
+# one-shot: slot 0 -> "boot_linux"
+dualboot android >/dev/null 2>&1 || true
+sync
+echo "rebooting into B ..."
+sync
+reboot -f

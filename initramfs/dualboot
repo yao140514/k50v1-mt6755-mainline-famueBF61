@@ -1,0 +1,20 @@
+#!/bin/sh
+# dualboot: one-shot boot request in misc (MTK2BOOT magic + u32 slot)
+# 0=android 1=linux 2=menu 3=android-chg 4=linux-chg
+dev=""
+for f in /sys/class/block/*/uevent; do
+	grep -q "PARTNAME=misc" "$f" 2>/dev/null || continue
+	dev="/dev/$(basename $(dirname "$f"))"
+	break
+done
+[ -z "$dev" ] && dev=/dev/mmcblk0p22
+case "$1" in
+linux)       printf 'MTK2BOOT\001\000\000\000' > /tmp/miscslot.bin ;;
+android)     printf 'MTK2BOOT\000\000\000\000' > /tmp/miscslot.bin ;;
+menu)        printf 'MTK2BOOT\002\000\000\000' > /tmp/miscslot.bin ;;
+android-chg) printf 'MTK2BOOT\003\000\000\000' > /tmp/miscslot.bin ;;
+linux-chg)   printf 'MTK2BOOT\004\000\000\000' > /tmp/miscslot.bin ;;
+*) echo "usage: dualboot linux|android|linux-chg|android-chg|menu"; exit 1 ;;
+esac
+dd if=/tmp/miscslot.bin of=$dev bs=512 count=1 conv=notrunc 2>/dev/null && sync
+echo "misc <- $1 ($dev)"

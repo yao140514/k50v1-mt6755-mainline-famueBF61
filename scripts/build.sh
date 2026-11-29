@@ -42,9 +42,11 @@ cp "$PROJ/drivers/mt6755_disp_dbg.c" drivers/mt6755_disp_dbg.c
 cp "$PROJ/drivers/mt6755_i2c_scan.c" drivers/mt6755_i2c_scan.c
 cp "$PROJ/drivers/mt6755_charger_probe.c" drivers/mt6755_charger_probe.c
 cp "$PROJ/drivers/mt6755_pmic.c" drivers/mt6755_pmic.c
+cp "$PROJ/drivers/mt6755_touch_probe.c" drivers/input/touchscreen/mt6755_touch_probe.c
 cp "$PROJ/drivers/input/axs15260.c" drivers/input/touchscreen/axs15260.c
 MKI2C=drivers/input/touchscreen/Makefile
 grep -q "axs15260.o" "$MKI2C" || echo 'obj-$(CONFIG_TOUCHSCREEN_AXS15260) += axs15260.o' >> "$MKI2C"
+grep -q "mt6755_touch_probe.o" "$MKI2C" || echo 'obj-y += mt6755_touch_probe.o' >> "$MKI2C"
 KI2C=drivers/input/touchscreen/Kconfig
 if ! grep -q "config TOUCHSCREEN_AXS15260" "$KI2C"; then
 	cat >> "$KI2C" <<'EOF'
@@ -88,6 +90,10 @@ step "2. configure"
 LEAN="$PROJ/../repo/kernel/config-6.12.115"
 if [ -f "$LEAN" ]; then
 	cp "$LEAN" "$OUT/.config"
+	# the lean config pins CMDLINE_FROM_BOOTLOADER; switch it to EXTEND so the
+	# built-in console parameters are always appended to what LK passes
+	sed -i 's/^CONFIG_CMDLINE_FROM_BOOTLOADER=y/# CONFIG_CMDLINE_FROM_BOOTLOADER is not set/' "$OUT/.config"
+	sed -i 's/^# CONFIG_CMDLINE_EXTEND is not set/CONFIG_CMDLINE_EXTEND=y/' "$OUT/.config"
 	make ARCH=arm64 CROSS_COMPILE="$CROSS" O="$OUT" olddefconfig
 else
 	make ARCH=arm64 CROSS_COMPILE="$CROSS" O="$OUT" defconfig
@@ -100,9 +106,13 @@ scripts/config --file "$OUT/.config" \
 	-e SERIAL_8250_MT6577 \
 	-e EARLY_PRINTK \
 	-e PRINTK \
+	--set-str CMDLINE "console=ttyS0,921600n8 console=tty0 earlycon loglevel=7 ignore_loglevel clk_ignore_unused pd_ignore_unused fbcon=map:0 logo.nologo" \
+	-d RANDOMIZE_BASE \
+	-d RELOCATABLE \
 	-e FB \
 	-e FB_SIMPLE \
 	-e TOUCHSCREEN_AXS15260 \
+	-e TOUCHSCREEN_HIMAX_HX83112B \
 	-d FB_LKFB \
 	-e FRAMEBUFFER_CONSOLE \
 	-e LOGO \
@@ -113,6 +123,13 @@ scripts/config --file "$OUT/.config" \
 	-d DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
 
 make ARCH=arm64 CROSS_COMPILE="$CROSS" O="$OUT" olddefconfig
+
+# olddefconfig always resets the arm64 cmdline choice back to
+# "from bootloader"; force EXTEND afterwards so the built-in console params
+# are appended to whatever the bootloader passes.
+sed -i 's/^CONFIG_CMDLINE_FROM_BOOTLOADER=y/# CONFIG_CMDLINE_FROM_BOOTLOADER is not set/' "$OUT/.config"
+sed -i 's/^# CONFIG_CMDLINE_EXTEND is not set/CONFIG_CMDLINE_EXTEND=y/' "$OUT/.config"
+grep -q '^CONFIG_CMDLINE_EXTEND=y' "$OUT/.config" || echo 'CONFIG_CMDLINE_EXTEND=y' >> "$OUT/.config"
 
 step "3. sanity check config"
 for opt in ARCH_MEDIATEK SERIAL_8250_CONSOLE SERIAL_8250_MT6577; do

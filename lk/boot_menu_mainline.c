@@ -15,7 +15,7 @@
  * misc slot == 2 ("dualboot menu" from Linux/Android).
  *
  * The selection is persisted into misc (magic MTK2BOOT + u32 slot):
- *   slot 0 = boot (Android)   slot 1 = boot_linux (mainline)   slot 2 = menu
+ *   slot 0 = boot (Android)   slot 1 = recovery (mainline)   slot 2 = menu
  */
 
 #include <sys/types.h>
@@ -32,10 +32,10 @@
 #include <platform/mt_pmic.h>
 #include <part_interface.h>
 
-#define MAINLINE_MENU_ITEMS 9
+#define MAINLINE_MENU_ITEMS 8
 static const char *menu_items[MAINLINE_MENU_ITEMS] = {
 	"Android Boot", "Linux Boot", "Android Charging", "Linux Charging",
-	"Bootloader", "Recovery", "Erase misc", "Reboot", "Power Off",
+	"Bootloader", "Erase misc", "Reboot", "Power Off",
 };
 
 extern char g_bootimg_part_override[24];
@@ -120,7 +120,7 @@ void boot_menu_mainline_select(void)
 				prev = 0;
 				continue;
 			}
-			if (select < 6)
+			if (select < 5)
 				break;		/* boot entries: single press */
 			/* destructive entries: double press within 2 s */
 			if (armed && get_timer(t_arm) < 2000)
@@ -149,11 +149,11 @@ void boot_menu_mainline_select(void)
 	if (select < 0)
 		return;
 	switch (select) {
-	case 0:	/* Android Boot */
+	case 0:	/* Android Boot -> boot */
 		g_bootimg_part_override[0] = 0;
 		g_boot_mode = NORMAL_BOOT;
 		break;
-	case 1:	/* Linux Boot */
+	case 1:	/* Linux Boot -> boot_linux */
 		strcpy(g_bootimg_part_override, "boot_linux");
 		g_boot_mode = NORMAL_BOOT;
 		break;
@@ -169,12 +169,9 @@ void boot_menu_mainline_select(void)
 	case 4:	/* Bootloader (fastboot) */
 		g_boot_mode = FASTBOOT;
 		break;
-	case 5:	/* Recovery */
-		g_boot_mode = RECOVERY_BOOT;
-		break;
-	case 6:	/* Erase misc */
+	case 5:	/* Erase misc */
 		video_printf("Erasing misc...\n");
-		if (partition_exists("misc")) {
+		if (partition_exists("misc") == PART_OK) {
 			unsigned char zbuf[512];
 
 			memset(zbuf, 0, sizeof(zbuf));
@@ -186,13 +183,13 @@ void boot_menu_mainline_select(void)
 		mdelay(800);
 		select = -1;	/* keep the misc default (now empty) */
 		break;
-	case 7:	/* Reboot */
+	case 6:	/* Reboot */
 		video_printf("Rebooting...\n");
 		mtk_wdt_init();		/* SW reset needs the WDT clocked */
 		mtk_wdt_sw_reset();
 		while (1)
 			;	/* not reached */
-	case 8:	/* Power Off */
+	case 7:	/* Power Off */
 		video_printf("Powering off...\n");
 		menu_psci_power_off();
 		while (1)

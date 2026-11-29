@@ -31,6 +31,7 @@
 #include <linux/font.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/gpio.h>
 #include <linux/kernel.h>
 #include <linux/power_supply.h>
 #include <linux/time64.h>
@@ -366,3 +367,23 @@ static int __init mt6755_disp_fixup(void)
 	return 0;
 }
 postcore_initcall(mt6755_disp_fixup);
+
+/*
+ * The touch reset line must be released AFTER the pinctrl/gpiochip drivers
+ * are up (postcore is far too early -- gpio_request() fails there).
+ */
+#if 0  /* driver owns the reset line now */
+static int __init ctp_rst_late(void)
+{
+	/* pinctrl base is 512 on this board: pin 10 -> gpio 522 */
+	if (!gpio_request(512 + 10, "ctp_rst_release")) {
+		gpio_direction_output(512 + 10, 0);
+		gpio_free(512 + 10);	/* hand the line over to the touch driver */
+		pr_info("mt6755-disp: ctp reset released and freed (gpio522=0)\n");
+	} else {
+		pr_info("mt6755-disp: gpio10 still busy\n");
+	}
+	return 0;
+}
+#endif
+

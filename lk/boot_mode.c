@@ -162,6 +162,18 @@ void boot_mode_select(void)
 
 
 		if (!factory_forbidden) {
+			/*
+			 * Power-off charging (KPOC) must NOT be disturbed: the
+			 * charger was detected before we got here and the LK has
+			 * to keep booting the charging image.  Showing our menu
+			 * in that state is what left the battery flat and forced
+			 * a reflash of the stock LK to charge.
+			 */
+			if (g_boot_mode == KERNEL_POWER_OFF_CHARGING_BOOT) {
+				dprintf(CRITICAL,
+					"[LK] power-off charging, menu skipped\n");
+				return;
+			}
 			if (mtk_detect_key(MT65XX_FACTORY_KEY)) {
 				dprintf(CRITICAL, "%s Detect key\n",MODULE_NAME);
 				dprintf(CRITICAL, "%s Enable factory mode\n",MODULE_NAME);
@@ -193,7 +205,7 @@ void boot_mode_select(void)
 			int have = 0;
 
 			memset(mbuf, 0, sizeof(mbuf));
-			if (partition_exists("misc") &&
+			if (partition_exists("misc") == PART_OK &&
 			    partition_read("misc", 0, mbuf, sizeof(mbuf)) > 0 &&
 			    memcmp(mbuf, "MTK2BOOT", 8) == 0) {
 				slot = (u32)mbuf[8] | ((u32)mbuf[9] << 8) |
@@ -212,6 +224,8 @@ void boot_mode_select(void)
 				dprintf(CRITICAL,
 					"[LK] misc one-shot: slot=%u, erasing\n",
 					slot);
+				/* slot 0/3 = Android -> "boot"
+				 * slot 1/4 = Linux   -> "boot_linux" */
 				if (slot == 1 || slot == 4)
 					strcpy(g_bootimg_part_override,
 					       "boot_linux");
@@ -230,7 +244,7 @@ void boot_mode_select(void)
 					g_boot_mode = NORMAL_BOOT;
 				}
 				memset(mbuf, 0, sizeof(mbuf));
-				if (partition_exists("misc"))
+				if (partition_exists("misc") == PART_OK)
 					partition_write("misc", 0, mbuf,
 							sizeof(mbuf));
 			} else {
@@ -250,6 +264,34 @@ void boot_mode_select(void)
 			 * DSI trigger (busy forever -> watchdog reset -> boot
 			 * loop) on this board.
 			 */
+			/*
+			 * Guarantee a console: append the serial parameters to
+			 * whatever cmdline LK assembled.  If they are missing
+			 * (header cmdline without console=/earlycon) the kernel
+			 * boots completely silent -- no serial, no fbcon.
+			 */
+			/*
+			 * Per-slot device tree.  load_device_tree() is called
+			 * very early and always reads the DTB from "boot", so a
+			 * kernel booted from another partition used to get a
+			 * foreign DTB (silent early death when they differ).
+			 * Re-load the DTB from the partition we are booting.
+			 */
+			if (g_bootimg_part_override[0]) {
+				extern int bldr_load_dtb(char *bl_part);
+
+				if (bldr_load_dtb(g_bootimg_part_override) < 0)
+					dprintf(CRITICAL,
+						"[LK] dtb reload from %s failed\n",
+						g_bootimg_part_override);
+				else
+					dprintf(CRITICAL,
+						"[LK] dtb reloaded from %s\n",
+						g_bootimg_part_override);
+			}
+
+			cmdline_append(" console=ttyS0,921600n8 console=tty0 earlycon loglevel=8 ignore_loglevel fw_devlink=permissive");
+
 			/*
 			 * Splash while the image loads.  NOT
 			 * mt_disp_show_boot_logo(): the logo animation DB on

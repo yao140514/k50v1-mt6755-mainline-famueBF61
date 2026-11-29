@@ -382,14 +382,19 @@
 		#size-cells = <0>;
 		status = "okay";
 
-		touchscreen@5d {
-			compatible = "axs,axs15260";
-			reg = <0x5d>;
+		/* real chip: Himax HX83112B (the LCM name is
+		 * hx83112b_fhdp_dsi_vdo_auo_rt4801).  RT4801 = the bias IC at
+		 * 0x3b, which the bring-up scanner found ACK-ing on this very
+		 * bus while 0x5d never answered.
+		 */
+		touchscreen@38 {
+			compatible = "himax,hx83112b";
+			reg = <0x38>;
 			interrupt-parent = <&pio>;
 			interrupts = <1 2>;		/* EINT0 = GPIO1, falling */
-			/* active-high reset: Android holds GPIO10 low while the
-			 * touch controller runs, so "running" = line low */
-			reset-gpios = <&pio 10 GPIO_ACTIVE_HIGH>;
+			/* probe scan: chip ACKs at 0x38 only when GPIO10 is
+			 * HIGH -> reset is active-low, running = high */
+			reset-gpios = <&pio 10 GPIO_ACTIVE_LOW>;
 			int-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
 			status = "okay";
 		};

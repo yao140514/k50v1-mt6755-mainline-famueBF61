@@ -16,8 +16,8 @@ new = old + """
 	 */
 	mt_set_gpio_mode(10, GPIO_MODE_00);
 	mt_set_gpio_dir(10, GPIO_DIR_OUT);
-	mt_set_gpio_out(10, GPIO_OUT_ONE);
-	dprintf(CRITICAL, "[BRINGUP] CTP reset released (GPIO10 high)\\n");
+	mt_set_gpio_out(10, GPIO_OUT_ZERO);	/* active-high reset: low = running */
+	dprintf(CRITICAL, "[BRINGUP] CTP reset released (GPIO10 low = running)\\n");
 """
 
 if old not in s:

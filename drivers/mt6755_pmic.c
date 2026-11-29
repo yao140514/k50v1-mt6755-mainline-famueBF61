@@ -103,6 +103,11 @@ static void __iomem *pwrap_base;
 static void __iomem *pwm_base;
 static bool chgmode;
 static bool chg_screen_on;	/* battery info page visible */
+static unsigned long chg_screen_deadline;	/* auto-off for the 6 s page */
+/* normal-operation backlight idle timer */
+int mt6353_bl_idle_sec = 300;	/* 0 = never turn the panel off */
+static bool bl_user_on = true;
+static int bl_idle_ticks;
 static int pwrkey_baseline = -1;
 static int pwrkey_hold_polls;
 static int pwrkey_press_ticks;
@@ -194,8 +199,13 @@ static void charger_reenable(void)
 	pwrap_update(MT6353_CHR_CON13, CHRWDT_WR | CHRWDT_EN, CHRWDT_WR | CHRWDT_EN);
 	pwrap_update(MT6353_CHR_CON15, BIT(0), BIT(0));
 
-	/* input current limit: CS_VTH 0xC = 450 mA */
-	pwrap_update(MT6353_CHR_CON4, 0xF, 0xC);
+	/*
+	 * Input/charge current limit.  CS_VTH is a 4 bit field; the board
+	 * used to run at 0xC ("450 mA" per MTK's table), which is less than
+	 * this device draws with the panel on (console + USB net + CPU), so
+	 * it drained even while plugged in.  Run at the top step instead.
+	 */
+	pwrap_update(MT6353_CHR_CON4, 0xF, 0xF);
 
 	/* the actual switch */
 	pwrap_update(MT6353_CHR_CON0, RG_CSDAC_EN | RG_CHR_EN,
@@ -209,6 +219,9 @@ static void charger_reenable(void)
 		     RG_VCDT_HV_EN | RG_PCHR_AUTOMODE | RG_CHR_EN,
 		     RG_VCDT_HV_EN | RG_PCHR_AUTOMODE | RG_CHR_EN);
 }
+
+static int auxadc_read_checked(int ch, u32 out_reg);
+static void bar_backlight_set(int level);
 
 static void charger_wdt_kick(struct work_struct *w);
 
@@ -232,6 +245,35 @@ static void charger_wdt_kick(struct work_struct *w)
 			charger_reenable();
 		}
 	}
+	/*
+	 * Safety net: never let the pack run down to the preloader's
+	 * emergency level again (an overnight session on the console used
+	 * to leave it at ~3.0 V).  Shut down cleanly instead.
+	 */
+	{
+		static unsigned int lowbat_hits;
+		int mv = auxadc_read_checked(0, MT6353_AUXADC_ADC23);
+
+		if (mv > 0 && mv < 3400) {
+			if (++lowbat_hits >= 6) {	/* ~60 s below 3.4 V */
+				pr_emerg("mt6353: battery %d mV -- shutting down\n", mv);
+				orderly_poweroff(true);
+			}
+		} else {
+			lowbat_hits = 0;
+		}
+	}
+
+	/* normal operation: turn the panel backlight off when idle */
+	if (!chgmode && bl_user_on && mt6353_bl_idle_sec > 0) {
+		if (++bl_idle_ticks >= mt6353_bl_idle_sec / 10) {
+			bl_user_on = false;
+			bl_idle_ticks = 0;
+			bar_backlight_set(0);
+			pr_info("mt6353: panel idle, backlight off\n");
+		}
+	}
+
 	schedule_delayed_work(&wdt_kick, KICK_INTERVAL);
 }
 
@@ -420,9 +462,25 @@ static void pwrkey_poll(struct work_struct *w)
 		bit = 0;
 
 	if (!chgmode) {
-		pwrkey_baseline = -1;
-		pwrkey_press_ticks = 0;
-		pwrkey_down = false;
+		/*
+		 * Power key toggles the panel backlight.  Act on RELEASE:
+		 * the key-up edge is the deliberate action, holding the key
+		 * must not flicker the panel (and toggling on both edges
+		 * made it look like the key had to stay pressed).
+		 */
+		if (pwrkey_baseline < 0)
+			pwrkey_baseline = bit;
+
+		if (bit != pwrkey_baseline && !pwrkey_down) {
+			pwrkey_down = true;	/* pressed, wait for release */
+		} else if (bit == pwrkey_baseline && pwrkey_down) {
+			pwrkey_down = false;
+			bl_user_on = !bl_user_on;
+			bl_idle_ticks = 0;
+			bar_backlight_set(bl_user_on ? PWM_LEVEL_DEFAULT : 0);
+			pr_info("mt6353: backlight %s by key\n",
+				bl_user_on ? "on" : "off");
+		}
 		schedule_delayed_work(&pwrkey_work, msecs_to_jiffies(300));
 		return;
 	}
@@ -440,23 +498,32 @@ static void pwrkey_poll(struct work_struct *w)
 		pwrkey_down = true;
 		pwrkey_press_ticks++;
 
-		/* held ~4 s (13 ticks): reboot to leave charging mode */
-		if (pwrkey_press_ticks >= 15) {
-			pr_info("mt6353: power key held, rebooting\n");
+		/* held ~8 s (27 ticks of 300 ms): reboot to leave charging mode */
+		if (pwrkey_press_ticks >= 27) {
+			pr_info("mt6353: power key held 8s, rebooting\n");
 			kernel_restart("charging-mode-exit");
 		}
 	} else if (pwrkey_down) {
-		/* released: short press toggles the battery info page */
-		if (pwrkey_press_ticks < 9) {
-			chg_screen_on = !chg_screen_on;
-			pr_info("mt6353: battery page %s\n",
-				chg_screen_on ? "on" : "off");
+		/* released: short press lights the battery page for 6 s */
+		if (pwrkey_press_ticks < 20) {
+			chg_screen_on = true;
+			chg_screen_deadline = jiffies + 6 * HZ;
+			pr_info("mt6353: battery page on for 6s\n");
 			chg_screen_refresh();
 		}
 		pwrkey_down = false;
 		pwrkey_press_ticks = 0;
 	} else {
 		pwrkey_press_ticks = 0;
+	}
+
+	/* the info page only lives 6 s, then the backlight goes out */
+	if (chg_screen_on && chg_screen_deadline &&
+	    time_after(jiffies, chg_screen_deadline)) {
+		chg_screen_on = false;
+		chg_screen_deadline = 0;
+		pr_info("mt6353: battery page timeout, screen off\n");
+		chg_screen_refresh();
 	}
 
 	/* keep the info page live while visible */
@@ -538,17 +605,42 @@ static ssize_t tz_store(struct kobject *kobj, struct kobj_attribute *a,
 	return count;
 }
 
+static ssize_t bl_idle_show(struct kobject *kobj, struct kobj_attribute *a,
+			    char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", mt6353_bl_idle_sec);
+}
+
+static ssize_t bl_idle_store(struct kobject *kobj, struct kobj_attribute *a,
+			     const char *buf, size_t count)
+{
+	int v;
+
+	if (kstrtoint(buf, 10, &v) == 0 && v >= 0 && v <= 86400) {
+		mt6353_bl_idle_sec = v;
+		bl_idle_ticks = 0;
+		if (v == 0 && !bl_user_on) {	/* disabling: light it up */
+			bl_user_on = true;
+			bar_backlight_set(PWM_LEVEL_DEFAULT);
+		}
+	}
+	return count;
+}
+
 static struct kobj_attribute chgmode_attr = __ATTR(chgmode, 0644,
 						   chgmode_show, chgmode_store);
 static struct kobj_attribute pwrkey_attr = __ATTR(pwrkey, 0444,
 						  pwrkey_show, NULL);
 static struct kobj_attribute tz_attr = __ATTR(tz_offset_min, 0644,
 					      tz_show, tz_store);
+static struct kobj_attribute bl_idle_attr = __ATTR(bl_idle_sec, 0644,
+						   bl_idle_show, bl_idle_store);
 
 static struct attribute *mt6353_attrs[] = {
 	&chgmode_attr.attr,
 	&pwrkey_attr.attr,
 	&tz_attr.attr,
+	&bl_idle_attr.attr,
 	NULL
 };
 
