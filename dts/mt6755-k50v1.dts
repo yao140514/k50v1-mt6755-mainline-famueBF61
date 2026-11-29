@@ -343,10 +343,18 @@
 		};
 	};
 
+	/*
+	 * I2C base clock.  The LK runs this controller with
+	 * I2C_CLK_RATE = 13.6 MHz (platform/mt6755/include/platform/mt_i2c.h)
+	 * and that is the value the stock touch driver works with.  The old
+	 * 66 MHz guess made mtk-i2c compute completely wrong timing
+	 * registers, which is why the hardware bus "ACKed but returned
+	 * garbage".
+	 */
 	clk_i2c: clock-i2c {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
-		clock-frequency = <66000000>;
+		clock-frequency = <13600000>;
 	};
 
 	i2c0: i2c@11007000 {
@@ -362,7 +370,13 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&i2c0_pins_default>;
 		clock-frequency = <100000>;
-		/* hardware controller still never completes a transfer */
+		/*
+		 * Still disabled: with the corrected 13.6 MHz clock it probes
+		 * and registers (adapter 0, i2c-mt65xx) but scans find no
+		 * devices, and it claims GPIO92/93 so the i2c-gpio bus that
+		 * does work cannot bind.  Needs the LK's mt_i2c init sequence
+		 * (auto_restart / timing / DMA) before it can be trusted.
+		 */
 		status = "disabled";
 	};
 
