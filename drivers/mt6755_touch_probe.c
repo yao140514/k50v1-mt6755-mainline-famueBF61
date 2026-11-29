@@ -132,6 +132,34 @@ static void vendor_read(struct i2c_adapter *adap, u32 addr, u8 *out, int len)
 	pr_info("touch-probe: vendor step3 (read 0x08,%d) -> %d", len, ret);
 }
 
+
+/* 12-point brute force: two reset polarities x six settle times. */
+static void scan_matrix(struct i2c_adapter *adap)
+{
+	static const int delays[] = { 1, 5, 20, 50, 100, 200 };
+	int pol, d, i;
+
+	for (pol = 0; pol < 2; pol++) {
+		for (d = 0; d < 6; d++) {
+			u8 id[4] = { 0 };
+			int assert_lvl = pol ? 1 : 0;
+			int release_lvl = pol ? 0 : 1;
+
+			if (gpio_request(CTP_RST_GPIO, "ctp_rst_scan"))
+				return;
+			gpio_direction_output(CTP_RST_GPIO, assert_lvl);
+			mdelay(20);
+			gpio_direction_output(CTP_RST_GPIO, release_lvl);
+			mdelay(delays[d]);
+			gpio_free(CTP_RST_GPIO);
+
+			vendor_read(adap, 0x900000d0, id, 4);
+			pr_info("touch-probe: MATRIX pol%d wait%3dms -> %02x %02x %02x %02x",
+				pol, delays[d], id[0], id[1], id[2], id[3]);
+		}
+	}
+}
+
 static void raw_read_id(struct i2c_adapter *adap)
 {
 	static const u8 orders[2][4] = {
@@ -204,6 +232,20 @@ static int __init mt6755_touch_probe_init(void)
 		gpio_free(CTP_RST_GPIO);
 	}
 
+	/*
+	 * proper_reset: exactly the upstream sequence -- assert 20 ms,
+	 * release, then let the ROM finish its flash check before the
+	 * first register access.
+	 */
+	if (!gpio_request(CTP_RST_GPIO, "ctp_rst_seq")) {
+		gpio_direction_output(CTP_RST_GPIO, 0);	/* assert */
+		mdelay(20);
+		gpio_direction_output(CTP_RST_GPIO, 1);	/* release */
+		mdelay(100);
+		gpio_free(CTP_RST_GPIO);
+		pr_info("touch-probe: proper_reset done");
+	}
+
 	{
 		u8 id[4] = { 0 };
 		int i;
@@ -224,6 +266,7 @@ static int __init mt6755_touch_probe_init(void)
 		}
 	}
 	drain_events(adap, 8);
+	scan_matrix(adap);
 	raw_read_id(adap);
 	try_writes(adap);
 	i2c_put_adapter(adap);
