@@ -377,7 +377,7 @@
 		pinctrl-0 = <&i2c0_gpio_pins>;
 		sda-gpios = <&pio 92 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
 		scl-gpios = <&pio 93 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		i2c-gpio,delay-us = <50>;	/* ~10 kHz: panel FPC has a lot of capacitance */
+		i2c-gpio,delay-us = <5>;	/* ~10 kHz: panel FPC has a lot of capacitance */
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "okay";

@@ -46,6 +46,92 @@ static void scan_bus(struct i2c_adapter *adap, const char *tag)
  * registers.  The in-tree driver fails this read, so we want to see what
  * the wire actually returns.
  */
+
+/* Himax chips keep answering reads with queued events while INT stays
+ * asserted, so register reads return event data instead of the ID.
+ * Flush a few packets first, then read the ID. */
+static void drain_events(struct i2c_adapter *adap, int n)
+{
+	struct i2c_msg msg;
+	u8 buf[4];
+	int i, ret;
+
+	for (i = 0; i < n; i++) {
+		msg.addr = 0x38;
+		msg.flags = I2C_M_RD;
+		msg.len = 4;
+		msg.buf = buf;
+		ret = i2c_transfer(adap, &msg, 1);
+		if (ret != 1)
+			break;
+		pr_info("touch-probe: drain[%d] = %02x %02x %02x %02x",
+			i, buf[0], buf[1], buf[2], buf[3]);
+		usleep_range(2000, 3000);
+	}
+}
+
+
+/* Exact sequence from the OPPO vendor driver (hx83112b_register_read):
+ *   1) write 4-byte address to register 0x00
+ *   2) write 0x00 to the command register 0x0C
+ *   3) read N bytes from register 0x08
+ */
+
+/* vendor write: one transfer  [0x00][addr.b0..b3][data...] */
+static void vendor_write(struct i2c_adapter *adap, u32 addr, u32 val)
+{
+	u8 buf[8];
+	int ret;
+
+	buf[0] = 0x00;
+	buf[1] = addr & 0xff;
+	buf[2] = (addr >> 8) & 0xff;
+	buf[3] = (addr >> 16) & 0xff;
+	buf[4] = (addr >> 24) & 0xff;
+	buf[5] = val & 0xff;
+	buf[6] = (val >> 8) & 0xff;
+	buf[7] = (val >> 16) & 0xff;
+
+	ret = i2c_transfer(adap, &(struct i2c_msg){
+		.addr = 0x38, .flags = 0, .len = 8, .buf = buf }, 1);
+	pr_info("touch-probe: vendor write %08x <- %08x : %d", addr, val, ret);
+}
+
+static void vendor_read(struct i2c_adapter *adap, u32 addr, u8 *out, int len)
+{
+	u8 abuf[5];
+	int ret;
+
+	abuf[0] = 0x00;
+	abuf[1] = addr & 0xff;
+	abuf[2] = (addr >> 8) & 0xff;
+	abuf[3] = (addr >> 16) & 0xff;
+	abuf[4] = (addr >> 24) & 0xff;
+
+	ret = i2c_transfer(adap, &(struct i2c_msg){
+		.addr = 0x38, .flags = 0, .len = 5, .buf = abuf }, 1);
+	pr_info("touch-probe: vendor step1 (addr) -> %d", ret);
+
+	{
+		u8 cbuf[2] = { 0x0c, 0x00 };
+
+		ret = i2c_transfer(adap, &(struct i2c_msg){
+			.addr = 0x38, .flags = 0, .len = 2, .buf = cbuf }, 1);
+		pr_info("touch-probe: vendor step2 (cmd 0x0c) -> %d", ret);
+	}
+
+	{
+		u8 rb = 0x08;
+		struct i2c_msg msgs[2] = {
+			{ .addr = 0x38, .flags = 0, .len = 1, .buf = &rb },
+			{ .addr = 0x38, .flags = I2C_M_RD, .len = len, .buf = out },
+		};
+
+		ret = i2c_transfer(adap, msgs, 2);
+	}
+	pr_info("touch-probe: vendor step3 (read 0x08,%d) -> %d", len, ret);
+}
+
 static void raw_read_id(struct i2c_adapter *adap)
 {
 	static const u8 orders[2][4] = {
@@ -118,6 +204,26 @@ static int __init mt6755_touch_probe_init(void)
 		gpio_free(CTP_RST_GPIO);
 	}
 
+	{
+		u8 id[4] = { 0 };
+		int i;
+
+		/* vendor hx83112b_power_on_init(): RawOut select + DSRAM init */
+		vendor_write(adap, 0x800204b4, 0x00000000);
+		vendor_write(adap, 0x100007fc, 0x00000000);
+		mdelay(20);
+		vendor_read(adap, 0x900000d0, id, 4);
+		pr_info("touch-probe: VENDOR ID = %02x %02x %02x %02x",
+			id[0], id[1], id[2], id[3]);
+		for (i = 0; i < 3; i++) {
+			u8 st[4] = { 0 };
+
+			vendor_read(adap, 0x900000a8 + i, st, 4);
+			pr_info("touch-probe: VENDOR reg%02x = %02x %02x %02x %02x",
+				i, st[0], st[1], st[2], st[3]);
+		}
+	}
+	drain_events(adap, 8);
 	raw_read_id(adap);
 	try_writes(adap);
 	i2c_put_adapter(adap);

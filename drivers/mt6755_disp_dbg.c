@@ -205,6 +205,21 @@ void mt6755_disp_chgmode_screen(int on)
 	bar_text_scale(bx + 20, by + bh + 145, buf, 2,
 		       (ma > 0) ? 0xff00ff00u : 0xffc0c0c0u);
 
+	/*
+	 * Charge speed and time-to-full.  The pack is the Desheng 505060P:
+	 * 2000 mAh nominal, 4.2 V charge limit.
+	 */
+	if (ma > 0 && cap >= 0) {
+		int remain = (2000 * (100 - cap) + 99) / 100;
+		int mins = (remain * 60) / ma;
+
+		snprintf(buf, sizeof(buf), "ETA %dh%02dm, %d mAh left",
+			 mins / 60, mins % 60, remain);
+	} else {
+		snprintf(buf, sizeof(buf), "ETA --");
+	}
+	bar_text_scale(bx + 20, by + bh + 190, buf, 2, 0xff00d0ffu);
+
 	/* clock */
 	now = ktime_get_real_seconds() + (time64_t)mt6353_tz_offset_min * 60;
 	time64_to_tm(now, 0, &tm);
@@ -212,7 +227,7 @@ void mt6755_disp_chgmode_screen(int on)
 	bar_text_scale(170, 640, buf, 3, 0xffffff00u);
 
 	/* hint */
-	bar_text(60, 760, "PWR: screen on/off    hold PWR 4s: reboot",
+	bar_text(60, 760, "PWR: screen on/off    hold PWR 8s: reboot",
 		 0xff808080u);
 }
 
